@@ -221,9 +221,15 @@ table.sched td:first-child{min-width:150px;background:var(--td-first-bg)}
 </div>
 <div class="mobile-btn-bar" id="mobile-btn-bar" style="display:none"></div>
 
-<div class="page-switcher">
-  <button class="page-btn active" id="pbtn-study" onclick="switchPage('study')">📚 Учебное</button>
-  <button class="page-btn" id="pbtn-holiday" onclick="switchPage('holiday')">🏖 Каникулярное</button>
+<div style="display:flex;align-items:center;gap:12px;margin-bottom:.75rem;flex-wrap:wrap">
+  <div class="page-switcher" style="margin-bottom:0">
+    <button class="page-btn active" id="gbtn-9" onclick="switchGrade('9')">9 классы</button>
+    <button class="page-btn" id="gbtn-11" onclick="switchGrade('11')">11 классы</button>
+  </div>
+  <div class="page-switcher" style="margin-bottom:0">
+    <button class="page-btn active" id="pbtn-study" onclick="switchPage('study')">📚 Учебное</button>
+    <button class="page-btn" id="pbtn-holiday" onclick="switchPage('holiday')">🏖 Каникулярное</button>
+  </div>
 </div>
 
 <div id="warn-bar" class="warn-bar"></div>
@@ -612,16 +618,65 @@ function shortName(full){ return SHORT[full]||full; }
 
 // Current active page: 'study' | 'holiday'
 var CURRENT_PAGE = 'study';
+// Current active grade: '9' | '11'
+var CURRENT_GRADE = '9';
 
 var WEEKDAYS = ['Понедельник','Вторник','Среда','Четверг','Пятница','Суббота'];
 var WEEKDAY_SHORT = ['Пн','Вт','Ср','Чт','Пт','Сб'];
 
-// SS = Study Schedule state (weekly, no dates)
-var SS = {
-  consults: [],   // {id, subject, teacher, day (0=Пн..5=Сб), ts, te}
-  schedule: {},   // same structure as S.schedule
-  active: 'c1'
+// SS = Study Schedule for grade 9 (weekly, no dates)
+var SS = { consults:[], schedule:{}, active:'c1' };
+
+// S11 = Holiday schedule for grade 11
+var S11 = {
+  classes: [
+    {id:'d1', name:'11А', students:[]},
+    {id:'d2', name:'11Б', students:[]},
+    {id:'d3', name:'11В', students:[]}
+  ],
+  consults: [],
+  schedule: {},
+  active: 'd1'
 };
+// SS11 = Study schedule for grade 11
+var SS11 = { consults:[], schedule:{}, active:'d1' };
+
+// Firebase paths per grade
+var FB_URL_9  = 'https://bsoschedule-default-rtdb.asia-southeast1.firebasedatabase.app/schedule.json';
+var FB_URL_11 = 'https://bsoschedule-default-rtdb.asia-southeast1.firebasedatabase.app/schedule11.json';
+var FB_URL = FB_URL_9; // active URL, changes on grade switch
+
+// Save current S/SS into grade cache, load other grade into S/SS
+function switchGrade(grade){
+  if(grade===CURRENT_GRADE) return;
+  // 1. Save current S/SS into the cache for the grade we're leaving
+  if(CURRENT_GRADE==='9'){
+    S11.classes =[]; S11.consults=[]; S11.schedule={}; // will be overwritten below
+  }
+  // Cache outgoing grade
+  var outCache = CURRENT_GRADE==='9'
+    ? {obj:S11, ssObj:SS11}
+    : {obj:{classes:S.classes,consults:S.consults,schedule:S.schedule,active:S.active},
+       ssObj:{consults:SS.consults,schedule:SS.schedule,active:SS.active}};
+  if(CURRENT_GRADE==='9'){
+    S11.classes=S.classes.slice(); S11.consults=S.consults.slice();
+    S11.schedule=JSON.parse(JSON.stringify(S.schedule)); S11.active=S.active;
+    SS11.consults=SS.consults.slice(); SS11.schedule=JSON.parse(JSON.stringify(SS.schedule));
+    SS11.active=SS.active;
+  } else {
+    // restore grade 9 - it's already in S/SS (we never modified them while on 11)
+  }
+
+  CURRENT_GRADE = grade;
+  FB_URL = grade==='9' ? FB_URL_9 : FB_URL_11;
+  document.getElementById('gbtn-9').classList.toggle('active',  grade==='9');
+  document.getElementById('gbtn-11').classList.toggle('active', grade==='11');
+
+  // Load new grade from Firebase
+  loadState(function(){
+    switchPage(CURRENT_PAGE);
+  });
+}
 
 function switchPage(page){
   CURRENT_PAGE = page;
@@ -629,8 +684,9 @@ function switchPage(page){
   document.getElementById('page-holiday').style.display = page==='holiday' ? '' : 'none';
   document.getElementById('pbtn-study').classList.toggle('active',   page==='study');
   document.getElementById('pbtn-holiday').classList.toggle('active', page==='holiday');
+  var gradeLabel = CURRENT_GRADE==='9' ? '9 классы' : '11 классы';
   document.getElementById('page-title').childNodes[0].nodeValue =
-    page==='study' ? 'Учебное расписание ' : 'Каникулярное расписание ';
+    (page==='study' ? 'Учебное расписание ' : 'Каникулярное расписание ') + '· '+gradeLabel+' ';
   if(page==='study'){
     document.getElementById('warn-bar').style.display='none';
     renderStudy();
@@ -1920,8 +1976,9 @@ var _restoreData = null;
 
 function downloadBackup(){
   var data = {
-    _version: 1,
+    _version: 2,
     _saved: new Date().toLocaleString('ru'),
+    _grade: CURRENT_GRADE,
     classes:    S.classes,
     consults:   S.consults,
     schedule:   S.schedule,
@@ -2007,9 +2064,11 @@ var MAX_UNDO = 20;
 
 function snapshotState(){
   return JSON.stringify({
-    classes:  S.classes,
-    consults: S.consults,
-    schedule: S.schedule
+    classes:    S.classes,
+    consults:   S.consults,
+    schedule:   S.schedule,
+    ssConsults: SS.consults,
+    ssSchedule: SS.schedule
   });
 }
 
@@ -2026,11 +2085,13 @@ function pushUndo(){
 function doUndo(){
   if(!UNDO_STACK.length) return;
   var snap = JSON.parse(UNDO_STACK.pop());
-  S.classes  = snap.classes;
-  S.consults = snap.consults;
-  S.schedule = snap.schedule;
+  S.classes   = snap.classes;
+  S.consults  = snap.consults;
+  S.schedule  = snap.schedule;
+  if(snap.ssConsults) SS.consults = snap.ssConsults;
+  if(snap.ssSchedule) SS.schedule = snap.ssSchedule;
   updateUndoBtn();
-  _render();   // render without pushing another snapshot
+  if(CURRENT_PAGE==='study') renderStudy(); else _render();
   saveState();
 }
 
@@ -2050,7 +2111,7 @@ function updateUndoBtn(){
 }
 
 // ===================== CLOUD SYNC (Firebase Realtime Database) =====================
-var FB_URL = 'https://bsoschedule-default-rtdb.asia-southeast1.firebasedatabase.app/schedule.json';
+// FB_URL is declared above and switches dynamically with grade
 var FB_API_KEY = 'AIzaSyDOh_EuTYPcGpinN8bJHO51Jp-eu81dCRA';
 var _saveTimer = null;
 var _lastSaveData = '';
@@ -2066,14 +2127,16 @@ function getAppearance(){
 
 function saveState(){
   var data = {
-    classes:   S.classes,
-    consults:  S.consults,
-    schedule:  S.schedule,
+    classes:    S.classes,
+    consults:   S.consults,
+    schedule:   S.schedule,
     ssConsults: SS.consults,
     ssSchedule: SS.schedule,
-    appear:    getAppearance(),
-    passwords: AUTH.passwords
+    appear:     getAppearance(),
+    passwords:  AUTH.passwords
   };
+  // For grade 9, also save cached grade 11 data alongside
+  // For grade 11, FB_URL already points to schedule11.json so data saves there
   var json = JSON.stringify(data);
   if(json === _lastSaveData) return;
   _lastSaveData = json;
@@ -2102,7 +2165,13 @@ function loadState(callback){
   .then(function(r){ return r.json(); })
   .then(function(saved){
     if(saved && saved.passwords) AUTH.passwords = Object.assign(AUTH.passwords, saved.passwords);
-    if(saved && saved.classes  && saved.classes.length)  S.classes  = saved.classes;
+    if(saved && saved.classes  && saved.classes.length){
+      S.classes = saved.classes;
+      // Set active to first class of this grade
+      if(!S.classes.find(function(c){return c.id===S.active;}))
+        S.active = S.classes[0] ? S.classes[0].id : S.active;
+      SS.active = S.active;
+    }
     if(saved && saved.consults && saved.consults.length) S.consults = saved.consults;
     if(saved && saved.schedule) S.schedule = saved.schedule;
     if(saved && saved.ssConsults) SS.consults = saved.ssConsults;
@@ -2130,8 +2199,8 @@ setInterval(function(){
   .then(function(r){ return r.json(); })
   .then(function(saved){
     if(!saved) return;
-    var incoming = JSON.stringify({classes:saved.classes,consults:saved.consults,schedule:saved.schedule,ss:saved.ssConsults,sss:saved.ssSchedule});
-    var current  = JSON.stringify({classes:S.classes,   consults:S.consults,   schedule:S.schedule,   ss:SS.consults,     sss:SS.schedule});
+    var incoming = JSON.stringify({cl:saved.classes,co:saved.consults,sc:saved.schedule,ss:saved.ssConsults,sss:saved.ssSchedule});
+    var current  = JSON.stringify({cl:S.classes,   co:S.consults,   sc:S.schedule,   ss:SS.consults,     sss:SS.schedule});
     if(incoming !== current){
       if(saved.classes  && saved.classes.length)  S.classes  = saved.classes;
       if(saved.consults && saved.consults.length) S.consults = saved.consults;
@@ -2160,7 +2229,8 @@ applyTheme = function(idx){
 // Reset button
 function resetAll(){
   var pageName = CURRENT_PAGE==='study' ? 'учебное' : 'каникулярное';
-  if(!confirm('Очистить ВСЕ консультации и назначения ('+pageName+' расписание)?\n\nСписки учеников и классы останутся.\nЭто действие нельзя отменить.')) return;
+  var gradeName = CURRENT_GRADE==='9' ? '9 классы' : '11 классы';
+  if(!confirm('Очистить ВСЕ консультации и назначения\n('+pageName+' расписание · '+gradeName+')?\n\nСписки учеников и классы останутся.\nЭто действие нельзя отменить.')) return;
   pushUndo();
   if(CURRENT_PAGE==='study'){
     SS.consults=[];
@@ -2181,9 +2251,25 @@ try{
   if(_sr && ROLE_LABELS[_sr]) AUTH.role = _sr;
 }catch(e){}
 applyRoleUI();
+// Load grade 9 data first
+FB_URL = FB_URL_9;
+CURRENT_GRADE = '9';
 loadState(function(){
   applyTheme(curTheme);
   switchPage('study');
+  // Preload grade 11 in background
+  fetch(FB_URL_11 + '?key=' + FB_API_KEY)
+  .then(function(r){return r.json();})
+  .then(function(saved){
+    if(!saved) return;
+    if(saved.classes && saved.classes.length) S11.classes = saved.classes;
+    if(saved.consults && saved.consults.length) S11.consults = saved.consults;
+    if(saved.schedule) S11.schedule = saved.schedule;
+    if(saved.ssConsults) SS11.consults = saved.ssConsults;
+    if(saved.ssSchedule) SS11.schedule = saved.ssSchedule;
+    if(S11.classes.length) S11.active = S11.classes[0].id;
+    SS11.active = S11.active;
+  }).catch(function(){});
 });
 window.addEventListener('resize', function(){ updateMobileBtnBar(); updateUndoBtn(); });
 </script>
