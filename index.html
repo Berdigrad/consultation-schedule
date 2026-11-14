@@ -647,32 +647,49 @@ var FB_URL_11 = 'https://bsoschedule-default-rtdb.asia-southeast1.firebasedataba
 var FB_URL = FB_URL_9; // active URL, changes on grade switch
 
 // Save current S/SS into grade cache, load other grade into S/SS
+// Кэш данных каждой параллели: свои классы, консультации и назначения
+var GRADE_CACHE = {'9':null,'11':null};
+
+function saveToGradeCache(g){
+  GRADE_CACHE[g] = JSON.parse(JSON.stringify({
+    classes:S.classes, consults:S.consults, schedule:S.schedule, active:S.active,
+    ssConsults:SS.consults, ssSchedule:SS.schedule, ssActive:SS.active
+  }));
+}
+function loadFromGradeCache(g){
+  var d = GRADE_CACHE[g];
+  if(!d){
+    // Пустая параллель: для 11-х — классы 11А/11Б/11В, для 9-х — классы по умолчанию
+    if(g==='11'){
+      d = {classes:[
+            {id:'d1',name:'11А',students:[]},
+            {id:'d2',name:'11Б',students:[]},
+            {id:'d3',name:'11В',students:[]}],
+           consults:[],schedule:{},active:'d1',
+           ssConsults:[],ssSchedule:{},ssActive:'d1'};
+    } else {
+      d = {classes:[],consults:[],schedule:{},active:'',ssConsults:[],ssSchedule:{},ssActive:''};
+    }
+  }
+  S.classes=d.classes; S.consults=d.consults; S.schedule=d.schedule; S.active=d.active;
+  SS.consults=d.ssConsults; SS.schedule=d.ssSchedule; SS.active=d.ssActive;
+}
+
 function switchGrade(grade){
   if(grade===CURRENT_GRADE) return;
-  // 1. Save current S/SS into the cache for the grade we're leaving
-  if(CURRENT_GRADE==='9'){
-    S11.classes =[]; S11.consults=[]; S11.schedule={}; // will be overwritten below
-  }
-  // Cache outgoing grade
-  var outCache = CURRENT_GRADE==='9'
-    ? {obj:S11, ssObj:SS11}
-    : {obj:{classes:S.classes,consults:S.consults,schedule:S.schedule,active:S.active},
-       ssObj:{consults:SS.consults,schedule:SS.schedule,active:SS.active}};
-  if(CURRENT_GRADE==='9'){
-    S11.classes=S.classes.slice(); S11.consults=S.consults.slice();
-    S11.schedule=JSON.parse(JSON.stringify(S.schedule)); S11.active=S.active;
-    SS11.consults=SS.consults.slice(); SS11.schedule=JSON.parse(JSON.stringify(SS.schedule));
-    SS11.active=SS.active;
-  } else {
-    // restore grade 9 - it's already in S/SS (we never modified them while on 11)
-  }
-
+  // 1. Запоминаем данные уходящей параллели
+  saveToGradeCache(CURRENT_GRADE);
+  // 2. Переключаемся и сразу подставляем данные новой параллели (без остатков старой)
   CURRENT_GRADE = grade;
   FB_URL = grade==='9' ? FB_URL_9 : FB_URL_11;
+  loadFromGradeCache(grade);
+  UNDO_STACK = [];            // история отмены относится к прежней параллели
+  _lastSaveData = '';
   document.getElementById('gbtn-9').classList.toggle('active',  grade==='9');
   document.getElementById('gbtn-11').classList.toggle('active', grade==='11');
-
-  // Load new grade from Firebase
+  applyRoleUI();
+  switchPage(CURRENT_PAGE);   // сразу показываем (пустую или из кэша)
+  // 3. Подтягиваем свежие данные этой параллели из Firebase
   loadState(function(){
     switchPage(CURRENT_PAGE);
   });
@@ -2164,7 +2181,7 @@ function loadState(callback){
   fetch(FB_URL + '?key=' + FB_API_KEY)
   .then(function(r){ return r.json(); })
   .then(function(saved){
-    if(saved && saved.passwords) AUTH.passwords = Object.assign(AUTH.passwords, saved.passwords);
+    if(saved && saved.passwords && CURRENT_GRADE==='9') AUTH.passwords = Object.assign(AUTH.passwords, saved.passwords);
     if(saved && saved.classes  && saved.classes.length){
       S.classes = saved.classes;
       // Set active to first class of this grade
@@ -2172,6 +2189,7 @@ function loadState(callback){
         S.active = S.classes[0] ? S.classes[0].id : S.active;
       SS.active = S.active;
     }
+    S.classes.forEach(function(cl){cl.students.forEach(function(full){if(!SHORT[full]){var pp=full.trim().split(/\s+/);SHORT[full]=pp[0]+(pp[1]?' '+pp[1][0]+'.':'');}});});
     if(saved && saved.consults && saved.consults.length) S.consults = saved.consults;
     if(saved && saved.schedule) S.schedule = saved.schedule;
     if(saved && saved.ssConsults) SS.consults = saved.ssConsults;
@@ -2257,19 +2275,6 @@ CURRENT_GRADE = '9';
 loadState(function(){
   applyTheme(curTheme);
   switchPage('study');
-  // Preload grade 11 in background
-  fetch(FB_URL_11 + '?key=' + FB_API_KEY)
-  .then(function(r){return r.json();})
-  .then(function(saved){
-    if(!saved) return;
-    if(saved.classes && saved.classes.length) S11.classes = saved.classes;
-    if(saved.consults && saved.consults.length) S11.consults = saved.consults;
-    if(saved.schedule) S11.schedule = saved.schedule;
-    if(saved.ssConsults) SS11.consults = saved.ssConsults;
-    if(saved.ssSchedule) SS11.schedule = saved.ssSchedule;
-    if(S11.classes.length) S11.active = S11.classes[0].id;
-    SS11.active = S11.active;
-  }).catch(function(){});
 });
 window.addEventListener('resize', function(){ updateMobileBtnBar(); updateUndoBtn(); });
 </script>
