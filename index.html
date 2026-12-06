@@ -616,12 +616,9 @@ var CURRENT_PAGE = 'study';
 var WEEKDAYS = ['Понедельник','Вторник','Среда','Четверг','Пятница','Суббота'];
 var WEEKDAY_SHORT = ['Пн','Вт','Ср','Чт','Пт','Сб'];
 
-// SS = Study Schedule state (weekly, no dates)
-var SS = {
-  consults: [],   // {id, subject, teacher, day (0=Пн..5=Сб), ts, te}
-  schedule: {},   // same structure as S.schedule
-  active: 'c1'
-};
+// SS = Study Schedule for grade 9 (weekly, no dates)
+var SS = { consults:[], schedule:{}, active:'c1' };
+
 
 function switchPage(page){
   CURRENT_PAGE = page;
@@ -2007,9 +2004,11 @@ var MAX_UNDO = 20;
 
 function snapshotState(){
   return JSON.stringify({
-    classes:  S.classes,
-    consults: S.consults,
-    schedule: S.schedule
+    classes:    S.classes,
+    consults:   S.consults,
+    schedule:   S.schedule,
+    ssConsults: SS.consults,
+    ssSchedule: SS.schedule
   });
 }
 
@@ -2026,11 +2025,13 @@ function pushUndo(){
 function doUndo(){
   if(!UNDO_STACK.length) return;
   var snap = JSON.parse(UNDO_STACK.pop());
-  S.classes  = snap.classes;
-  S.consults = snap.consults;
-  S.schedule = snap.schedule;
+  S.classes   = snap.classes;
+  S.consults  = snap.consults;
+  S.schedule  = snap.schedule;
+  if(snap.ssConsults) SS.consults = snap.ssConsults;
+  if(snap.ssSchedule) SS.schedule = snap.ssSchedule;
   updateUndoBtn();
-  _render();   // render without pushing another snapshot
+  if(CURRENT_PAGE==='study') renderStudy(); else _render();
   saveState();
 }
 
@@ -2066,14 +2067,15 @@ function getAppearance(){
 
 function saveState(){
   var data = {
-    classes:   S.classes,
-    consults:  S.consults,
-    schedule:  S.schedule,
+    classes:    S.classes,
+    consults:   S.consults,
+    schedule:   S.schedule,
     ssConsults: SS.consults,
     ssSchedule: SS.schedule,
-    appear:    getAppearance(),
-    passwords: AUTH.passwords
+    appear:     getAppearance(),
+    passwords:  AUTH.passwords
   };
+  // For grade 9, also save cached grade 11 data alongside
   var json = JSON.stringify(data);
   if(json === _lastSaveData) return;
   _lastSaveData = json;
@@ -2095,6 +2097,35 @@ function saveState(){
   }, 800);
 }
 
+// Firebase не хранит пустые массивы и объекты — возвращаем их при чтении
+function applySaved(saved){
+  if(!saved) return;
+  if(saved.classes && saved.classes.length){
+    S.classes = saved.classes.map(function(cl){
+      cl.students = cl.students || [];
+      return cl;
+    });
+  }
+  S.consults  = saved.consults   || [];
+  S.schedule  = saved.schedule   || {};
+  SS.consults = saved.ssConsults || [];
+  SS.schedule = saved.ssSchedule || {};
+  // активные вкладки должны указывать на существующие классы
+  if(!S.classes.some(function(cl){return cl.id===S.active;}))  S.active  = S.classes[0] ? S.classes[0].id : '';
+  if(!S.classes.some(function(cl){return cl.id===SS.active;})) SS.active = S.classes[0] ? S.classes[0].id : '';
+  S.classes.forEach(function(cl){
+    cl.students.forEach(function(full){
+      if(!SHORT[full]){
+        var pp = full.trim().split(/\s+/);
+        SHORT[full] = pp[0] + (pp[1] ? ' '+pp[1][0]+'.' : '');
+      }
+    });
+  });
+}
+function stateKey(){
+  return JSON.stringify({cl:S.classes,co:S.consults,sc:S.schedule,ss:SS.consults,sss:SS.schedule});
+}
+
 function loadState(callback){
   var statusEl = document.getElementById('sync-status');
   if(statusEl) statusEl.textContent = '⏳ Загрузка...';
@@ -2102,11 +2133,7 @@ function loadState(callback){
   .then(function(r){ return r.json(); })
   .then(function(saved){
     if(saved && saved.passwords) AUTH.passwords = Object.assign(AUTH.passwords, saved.passwords);
-    if(saved && saved.classes  && saved.classes.length)  S.classes  = saved.classes;
-    if(saved && saved.consults && saved.consults.length) S.consults = saved.consults;
-    if(saved && saved.schedule) S.schedule = saved.schedule;
-    if(saved && saved.ssConsults) SS.consults = saved.ssConsults;
-    if(saved && saved.ssSchedule) SS.schedule = saved.ssSchedule;
+    applySaved(saved);
     if(saved && saved.appear){
       var a = saved.appear;
       if(a.fontSize  && document.getElementById('sel-size'))   document.getElementById('sel-size').value   = a.fontSize;
@@ -2130,14 +2157,9 @@ setInterval(function(){
   .then(function(r){ return r.json(); })
   .then(function(saved){
     if(!saved) return;
-    var incoming = JSON.stringify({classes:saved.classes,consults:saved.consults,schedule:saved.schedule,ss:saved.ssConsults,sss:saved.ssSchedule});
-    var current  = JSON.stringify({classes:S.classes,   consults:S.consults,   schedule:S.schedule,   ss:SS.consults,     sss:SS.schedule});
-    if(incoming !== current){
-      if(saved.classes  && saved.classes.length)  S.classes  = saved.classes;
-      if(saved.consults && saved.consults.length) S.consults = saved.consults;
-      if(saved.schedule) S.schedule = saved.schedule;
-      if(saved.ssConsults) SS.consults = saved.ssConsults;
-      if(saved.ssSchedule) SS.schedule = saved.ssSchedule;
+    var before = stateKey();
+    applySaved(saved);
+    if(stateKey() !== before){
       if(CURRENT_PAGE==='study') renderStudy(); else _render();
     }
   }).catch(function(){});
