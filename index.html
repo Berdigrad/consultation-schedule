@@ -489,8 +489,8 @@ table.sched td:first-child{min-width:150px;background:var(--td-first-bg)}
   <div class="modal">
     <h3 id="m-import-title">Загрузить список из Excel</h3>
     <p style="font-size:12px;color:var(--muted);margin-bottom:.75rem">
-      Файл Excel: первый столбец — Фамилия Имя, второй — класс (9а/9б/9в).<br>
-      Либо один столбец — только ученики выбранного класса.
+      В файле: ФИО и (по желанию) класс — в любом порядке столбцов, например «Иванов Иван | 9Г».<br>
+      Если класса в файле нет — все строки попадут в выбранный класс. Список класса будет заменён.
     </p>
     <div class="field">
       <label>Класс для импорта</label>
@@ -1370,13 +1370,42 @@ function saveCopy(){
 }
 
 // ===================== CLASS MANAGEMENT =====================
+// Буквы-двойники латиницы -> кириллица (на случай, если класс набран латиницей)
+function latinToCyr(s){
+  var m={A:'А',B:'В',C:'С',E:'Е',H:'Н',K:'К',M:'М',O:'О',P:'Р',T:'Т',X:'Х'};
+  return String(s).replace(/[A-Z]/g,function(ch){return m[ch]||ch;});
+}
+// Приводит название класса к виду для сравнения: "9 г" -> "9Г"
+function normCls(s){
+  return latinToCyr(String(s||'').replace(/[\s\-–.«»"'()]/g,'').toUpperCase());
+}
+// "9г", "9 г", "9-Г" -> "9Г"; нестандартные названия оставляем как есть
+function formatClassName(raw){
+  var t=String(raw||'').trim();
+  var m=t.match(/^(\d{1,2})\s*-?\s*([A-Za-zА-Яа-яЁё])$/);
+  return m ? m[1]+latinToCyr(m[2].toUpperCase()) : t;
+}
+// Классы всегда по порядку: 9А, 9Б, 9В, 9Г, 10А, 11А ...
+function sortClasses(){
+  S.classes.sort(function(a,b){
+    return a.name.localeCompare(b.name,'ru',{numeric:true,sensitivity:'base'});
+  });
+}
+
 function saveClass(){
-  var name=document.getElementById('f-class-name').value.trim();
+  var name=formatClassName(document.getElementById('f-class-name').value);
   if(!name) return;
-  pushUndo();
-  var id='c'+Date.now();
-  S.classes.push({id:id,name:name,students:[]});
-  S.active=id; SS.active=id;
+  var existing=S.classes.find(function(c){return normCls(c.name)===normCls(name);});
+  if(existing){
+    // такой класс уже есть — просто переключаемся на него
+    S.active=existing.id; SS.active=existing.id;
+  } else {
+    pushUndo();
+    var id='c'+Date.now();
+    S.classes.push({id:id,name:name,students:[]});
+    sortClasses();
+    S.active=id; SS.active=id;
+  }
   closeOverlay('m-class');
   if(CURRENT_PAGE==='study') renderStudy(); else render();
   saveState();
@@ -1709,26 +1738,38 @@ function drawPngCell(ctx,x,y,w,h,fill,stroke){
 }
 
 // ===================== EXCEL IMPORT =====================
-var _importData = []; // parsed rows ready to apply
+var _importData = {};   // classId -> [ФИО]
 var _importCid = null;
+
+function ensureShort(full){
+  if(!SHORT[full]){
+    var parts = full.trim().split(/\s+/);
+    SHORT[full] = parts[0] + (parts[1] ? ' '+parts[1][0]+'.' : '');
+  }
+}
 
 function openImportModal(cid, anchor){
   _importCid = cid;
-  _importData = [];
+  _importData = {};
   var cls = S.classes.find(function(c){return c.id===cid;});
   document.getElementById('m-import-title').textContent = 'Загрузить список — '+(cls?cls.name:'');
-  document.getElementById('import-preview').textContent = '';
+  var prev = document.getElementById('import-preview');
+  prev.textContent = ''; prev.style.whiteSpace = 'pre-line';
   document.getElementById('import-err').style.display = 'none';
   document.getElementById('f-import-file').value = '';
   document.getElementById('btn-import-apply').disabled = true;
-  // Populate class selector
   var sel = document.getElementById('f-import-class');
   sel.innerHTML = S.classes.map(function(c){
     return '<option value="'+e(c.id)+'"'+(c.id===cid?' selected':'')+'>'+e(c.name)+'</option>';
   }).join('') + '<option value="__all__">Все классы из файла</option>';
   openOverlay('m-import', anchor);
-  // Listen to file input
   document.getElementById('f-import-file').onchange = parseImportFile;
+  sel.onchange = parseImportFile;   // пересчитать предпросмотр при смене класса
+}
+
+// Метка класса в ячейке: "9А", "9 а", "9-Г", "11В"
+function isClassLabel(s){
+  return /^\d{1,2}[A-ZА-ЯЁ]$/.test(normCls(s)) && String(s).trim().length<=6;
 }
 
 function parseImportFile(){
@@ -1737,42 +1778,69 @@ function parseImportFile(){
   var reader = new FileReader();
   reader.onload = function(ev){
     try{
-      var data = new Uint8Array(ev.target.result);
-      var wb = XLSX.read(data, {type:'array'});
+      var wb = XLSX.read(new Uint8Array(ev.target.result), {type:'array'});
       var ws = wb.Sheets[wb.SheetNames[0]];
       var rows = XLSX.utils.sheet_to_json(ws, {header:1, defval:''});
-      var filterCid = document.getElementById('f-import-class').value;
-      var filterCls = filterCid==='__all__' ? null : S.classes.find(function(c){return c.id===filterCid;});
 
-      // Detect format: 1 col (name only) or 2 cols (name, class)
-      var parsed = {}; // className -> [fullName]
-      S.classes.forEach(function(c){parsed[c.name]=[];});
-
+      // 1) разбор строк: ищем ячейку с классом, остальные ячейки — ФИО
+      var entries = [], first = true;
       rows.forEach(function(row){
-        var col0 = String(row[0]||'').trim();
-        var col1 = String(row[1]||'').trim();
-        if(!col0) return;
-        // If col1 looks like a class name
-        var clsName = col1.replace(/\s/g,'').toUpperCase(); // "9А"
-        var matchedCls = S.classes.find(function(c){return c.name.toUpperCase()===clsName;});
-        if(matchedCls){
-          if(!parsed[matchedCls.name]) parsed[matchedCls.name]=[];
-          parsed[matchedCls.name].push(col0);
-        } else if(filterCls){
-          // Single-column: assign all to selected class
-          parsed[filterCls.name].push(col0);
+        var cells = row.map(function(x){return String(x).trim();})
+                       .filter(function(x){return x && !/^\d+$/.test(x);});   // пустые и номера строк
+        if(!cells.length) return;
+        var clsIdx = -1;
+        for(var i=0;i<cells.length;i++){ if(isClassLabel(cells[i])){clsIdx=i;break;} }
+        var label = clsIdx>=0 ? normCls(cells[clsIdx]) : null;
+        var name  = cells.filter(function(_,i){return i!==clsIdx;}).join(' ').replace(/\s+/g,' ').trim();
+        if(first){
+          first = false;
+          if(/^(фио|ф\.?\s?и\.?\s?о|фамилия|ученик|имя|список|класс)/i.test(name)) return;   // заголовок
         }
+        if(name) entries.push({label:label, name:name});
       });
+      var hasClassCol = entries.some(function(x){return x.label;});
 
-      // Build preview and _importData
-      _importData = parsed;
-      var prevLines = [];
-      Object.keys(parsed).forEach(function(cn){
-        if(parsed[cn].length) prevLines.push(cn+': '+parsed[cn].length+' уч. — '+parsed[cn].slice(0,3).join(', ')+(parsed[cn].length>3?'...':''));
+      // 2) раскладываем по классам
+      var selId = document.getElementById('f-import-class').value;
+      var data = {}, unknown = {}, found = {};
+      function add(cid, name){
+        if(!data[cid]) data[cid]=[];
+        if(data[cid].indexOf(name)<0) data[cid].push(name);
+      }
+      if(selId==='__all__'){
+        entries.forEach(function(x){
+          if(!x.label) return;
+          found[x.label]=true;
+          var cls = S.classes.find(function(c){return normCls(c.name)===x.label;});
+          if(cls) add(cls.id, x.name); else unknown[x.label]=(unknown[x.label]||0)+1;
+        });
+      } else {
+        var cls = S.classes.find(function(c){return c.id===selId;});
+        if(cls){
+          entries.forEach(function(x){
+            if(x.label) found[x.label]=true;
+            if(!hasClassCol || x.label===normCls(cls.name)) add(cls.id, x.name);
+          });
+        }
+      }
+
+      // 3) предпросмотр
+      _importData = data;
+      var lines = [];
+      S.classes.forEach(function(c){
+        var n = data[c.id];
+        if(n && n.length) lines.push(c.name+': '+n.length+' уч. — '+n.slice(0,3).join(', ')+(n.length>3?'…':''));
       });
-      document.getElementById('import-preview').textContent = prevLines.join('\n') || 'Ничего не найдено';
+      var warn = [];
+      Object.keys(unknown).forEach(function(l){
+        warn.push('⚠ Класс '+l+' ('+unknown[l]+' уч.) не создан в приложении — сначала добавьте его кнопкой «+ Класс»');
+      });
+      if(!lines.length && selId!=='__all__' && hasClassCol){
+        warn.push('⚠ В файле нет учеников этого класса. Классы в файле: '+Object.keys(found).join(', '));
+      }
+      document.getElementById('import-preview').textContent = lines.concat(warn).join('\n') || 'В файле ничего не найдено';
       document.getElementById('import-err').style.display='none';
-      document.getElementById('btn-import-apply').disabled = prevLines.length===0;
+      document.getElementById('btn-import-apply').disabled = lines.length===0;
     } catch(err){
       document.getElementById('import-err').textContent='Ошибка чтения файла: '+err.message;
       document.getElementById('import-err').style.display='block';
@@ -1783,21 +1851,17 @@ function parseImportFile(){
 }
 
 function applyImport(){
-  if(!_importData) return;
+  var ids = Object.keys(_importData||{});
+  if(!ids.length) return;
   pushUndo();
-  Object.keys(_importData).forEach(function(clsName){
-    var names = _importData[clsName];
-    if(!names.length) return;
-    var cls = S.classes.find(function(c){return c.name===clsName;});
-    if(!cls) return;
-    names.forEach(function(full){
-      if(!SHORT[full]){
-        var parts = full.trim().split(/\s+/);
-        SHORT[full] = parts[0] + (parts[1] ? ' '+parts[1][0]+'.' : '');
-      }
-    });
+  ids.forEach(function(cid){
+    var names = _importData[cid];
+    var cls = S.classes.find(function(c){return c.id===cid;});
+    if(!cls || !names.length) return;
+    names.forEach(ensureShort);
     cls.students = names;
   });
+  _importData = {};
   closeOverlay('m-import');
   if(CURRENT_PAGE==='study') renderStudy(); else render();
   saveState();
@@ -1974,7 +2038,8 @@ function applyRestore(){
   if(!_restoreData) return;
   if(!confirm('Восстановить расписание из файла?\n\nТекущие данные будут заменены.')) return;
   pushUndo();
-  S.classes  = _restoreData.classes  || S.classes;
+  S.classes  = (_restoreData.classes || S.classes).map(function(cl){cl.students=cl.students||[];return cl;});
+  sortClasses();
   S.consults = _restoreData.consults || [];
   S.schedule = _restoreData.schedule || {};
   SS.consults= _restoreData.ssConsults || [];
@@ -2106,6 +2171,7 @@ function applySaved(saved){
       return cl;
     });
   }
+  sortClasses();
   S.consults  = saved.consults   || [];
   S.schedule  = saved.schedule   || {};
   SS.consults = saved.ssConsults || [];
